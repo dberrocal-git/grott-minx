@@ -15,6 +15,7 @@ from grottdata import decrypt, format_multi_line, procdata
 logger = logging.getLogger(__name__)
 
 known_protocols = (0x00, 0x02, 0x05, 0x06)
+MAX_DATA_LENGTH = 4096  # Framing sanity limit, independent of the TCP read size.
 # Register read/write record types the Growatt server may send towards the datalogger/inverter.
 blocked_rectypes = (0x05, 0x06, 0x10, 0x18, 0x19)
 # Record types observed (ShineLink-X 7.x) to carry an undeclared encrypted trailer after the frame.
@@ -128,7 +129,24 @@ def build_time_command(record):
     return masked + calc_crc(masked).to_bytes(2, "big")
 
 
-def find_next_header(buf):
+def _record_length(buf, offset=0):
+    """Returns the wire size from the first six header bytes, or zero for implausible framing."""
+    protocol = buf[offset + 3]
+    if buf[offset + 2] != 0 or protocol not in known_protocols:
+        return 0
+    length = int.from_bytes(buf[offset + 4 : offset + 6], "big")
+    # The length includes the device and record type bytes, but excludes the optional CRC.
+    if not 2 <= length <= MAX_DATA_LENGTH:
+        return 0
+    return length + (8 if protocol in (0x05, 0x06) else 6)
+
+
+def _valid_crc(record):
+    """Checks the trailing CRC of a complete protocol 05 or 06 record."""
+    return calc_crc(record[:-2]) == int.from_bytes(record[-2:], "big")
+
+
+def find_next_header(buf, start=1):
     """Returns the offset of the next plausible record header in *buf*, or -1.
 
     A plausible header has a zero protocol high byte, a known protocol id and a
@@ -137,11 +155,17 @@ def find_next_header(buf):
     O(n^2) stall of the single-threaded relay loop.
     """
     limit = min(len(buf) - 7, 8192)
-    for i in range(1, max(limit, 1)):
-        if buf[i + 2] == 0x00 and buf[i + 3] in known_protocols:
-            length = int.from_bytes(buf[i + 4 : i + 6], "big")
-            if 0 < length <= 4096:
-                return i
+    for i in range(start, limit):
+        size = _record_length(buf, i)
+        if not size:
+            continue
+        # A low sequence number can look like a protocol ID one or two bytes early.
+        # Prefer an overlapping 05/06 frame unless the first candidate has its own CRC.
+        overlap = any(buf[j + 3] in (0x05, 0x06) and _record_length(buf, j) for j in (i + 1, i + 2))
+        if not overlap:
+            return i
+        if buf[i + 3] in (0x05, 0x06) and (i + size > len(buf) or _valid_crc(buf[i : i + size])):
+            return i  # Recheck an incomplete candidate when more bytes arrive.
     return -1
 
 
@@ -229,6 +253,7 @@ class Proxy:
         self.input_list = []  # Sockets watched for input.
         self.channel = {}     # Socket <-> peer socket (peer is None for locally-served connections).
         self.recvbuf = {}     # Per-socket (possibly partial) record parse buffer.
+        self.resyncing = set()  # Sockets still looking for a frame boundary after noise.
         self.sendbuf = {}     # Per-socket outbound queue.
         self.serverside = set()  # Sockets connected to the Growatt server.
         self.fallback_deadline = {}  # Fallback socket -> monotonic time to retry Growatt.
@@ -592,15 +617,16 @@ class Proxy:
         localmode = peer is None  # No-forward mode or offline fallback: the proxy ACKs records.
 
         while len(buf) >= 8:
-            protocol = buf[3]
-            datalength = int.from_bytes(buf[4:6], "big")
-            reclength = datalength + 8 if protocol in (0x05, 0x06) else datalength + 6
-
-            # reclength < 8 would make the rectype byte (record[7]) out of range below;
-            # such implausibly short "records" are treated as noise, same as an unknown protocol.
-            if protocol not in known_protocols or datalength == 0 or reclength < 8:
-                nxt = find_next_header(buf)
-                skipped = buf[:nxt] if nxt != -1 else buf
+            # A trailer at offset zero can mimic a large record and absorb later readings.
+            reclength = _record_length(buf)
+            if not reclength or sock in self.resyncing:
+                self.resyncing.add(sock)
+                nxt = find_next_header(buf, start=0 if reclength else 1)
+            else:
+                nxt = 0
+            if nxt != 0:
+                # The last seven bytes may contain the start of a split eight-byte header.
+                skipped = buf[:nxt] if nxt != -1 else buf[:-7]
                 if loggersock in self.trace:
                     self._trace(loggersock, sender, f"noise/{len(skipped)}B")
                 last = self.lastrec.get(sock)
@@ -622,24 +648,21 @@ class Proxy:
                 if perrecord:
                     if squelching and sock in self.swallow_trailer:
                         # Undeclared encrypted trailer of the withheld timesync response; may
-                        # span several TCP chunks, so the flag survives an inconclusive scan.
-                        if nxt != -1:
-                            self.swallow_trailer.discard(sock)
+                        # span several TCP chunks, so wait for the next complete record.
                         logger.debug("Withheld %d trailer byte(s) of the suppressed timesync response", len(skipped))
                     else:
                         self.queue_send(peer, skipped)  # Fail open: an unparseable stream is never withheld.
                         if sock not in self.channel:
                             return
-                if nxt == -1:
-                    buf = b""
-                    break
-                buf = buf[nxt:]  # Resume parsing at the recovered header.
+                buf = buf[len(skipped):]
                 continue
 
             if len(buf) < reclength:
                 break  # Incomplete record: keep it buffered until more data arrives.
 
+            self.resyncing.discard(sock)
             record = buf[:reclength]
+            protocol = record[3]
             buf = buf[reclength:]
 
             # Hex dump is expensive: build it only when DEBUG is active.
@@ -654,7 +677,7 @@ class Proxy:
                 self.lastrec[sock] = (record[7], protocol, reclength)
 
                 # CRC16-Modbus trailer (protocols 05/06 only).
-                crc_ok = protocol not in (0x05, 0x06) or calc_crc(record[:-2]) == int.from_bytes(record[-2:], "big")
+                crc_ok = protocol not in (0x05, 0x06) or _valid_crc(record)
                 rectype = record[7]
                 if loggersock in self.trace:
                     self._trace(loggersock, sender, f"{rectype:02x}/{reclength}B" + ("" if crc_ok else " bad-crc"))
@@ -779,6 +802,7 @@ class Proxy:
             if s in self.input_list:
                 self.input_list.remove(s)
             self.recvbuf.pop(s, None)
+            self.resyncing.discard(s)
             self.sendbuf.pop(s, None)
             self.serverside.discard(s)
             self.fallback_deadline.pop(s, None)

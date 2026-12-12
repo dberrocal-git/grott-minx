@@ -16,6 +16,7 @@ import threading
 import time
 import types
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 logging.basicConfig(level=logging.WARNING)
@@ -810,6 +811,37 @@ def test_malformed_records_dont_corrupt_stream():
     check("the valid record right after it is still processed", calls == [600], f"calls={calls}")
 
 
+def test_resync_across_reads():
+    """Noise must not absorb the following record, even if its header straddles two reads."""
+    conf = make_conf(grottport=0, timesync=True)
+    proxy = Proxy(conf)
+    dl, cloud = Mock(), Mock()
+    proxy.channel[dl] = cloud
+    proxy.timesynced.add(dl)  # Exercise per-record forwarding, including unparseable bytes.
+    record = make_record(0x41)
+    trailer = b"\xff" * 16
+    cases = [
+        ("oversized 05", bytes.fromhex("1122000574d6016f"), record, 0),  # 29,918 B with CRC
+        ("oversized 02", bytes.fromhex("1122000274f4016f"), record, 0),  # 29,946 B without CRC
+        ("invalid protocol high byte", bytes.fromhex("1122ff060320016f"), record, 0),
+        ("short 06 length", bytes.fromhex("112200060001016f"), record, 0),
+        ("maximum length", trailer, make_record(0x41, total_len=4104), 8),
+    ]
+    cases.extend((f"split at byte {i}", trailer, record, i) for i in range(1, 8))
+    cases.extend((f"low sequence {seq}", trailer, make_record(seq), 5) for seq in (0, 2, 5, 6))
+    try:
+        for label, noise, frame, split in cases:
+            with patch.object(grottproxy, "procdata") as process, patch.object(proxy, "queue_send") as send:
+                proxy.parse_stream(dl, noise + frame[:split], conf)
+                proxy.parse_stream(dl, frame[split:], conf)
+                forwarded = b"".join(call.args[1] for call in send.call_args_list if call.args[0] is cloud)
+                check(f"resync ({label}): decode once and relay intact",
+                      process.call_count == 1 and process.call_args.args[1] == frame
+                      and forwarded == noise + frame and not proxy.recvbuf[dl] and dl not in proxy.resyncing)
+    finally:
+        proxy.shutdown()
+
+
 def test_resync_bounded():
     """find_next_header never scans past its window, however large the noise run is."""
     noise = b"\xff" * 100_000
@@ -997,6 +1029,7 @@ if __name__ == "__main__":
     test_timesync_response_withheld_from_cloud()
     test_unanswered_timesync_logs_setup_trace()
     test_malformed_records_dont_corrupt_stream()
+    test_resync_across_reads()
     test_resync_bounded()
     test_mqtt_publish_never_blocks_the_caller()
     test_mqtt()

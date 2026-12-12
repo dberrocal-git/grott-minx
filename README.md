@@ -187,6 +187,11 @@ sequenceDiagram
 - Record header: 8 bytes — `seq(2) | protocol(2) | length(2) | deviceno(1) | rectype(1)`.
   Total record size is `length + 8` (protocols `05`/`06`, CRC16-Modbus suffix) or
   `length + 6` (protocols `00`/`02`).
+- The decoder accepts a zero protocol high byte and a declared length of 2 to
+  4096 bytes, including the device and record type. It uses the same checks
+  when searching for the next header after unexpected bytes. It keeps up to
+  seven trailing bytes for a header split across TCP reads. In transparent
+  mode the proxy still forwards all bytes immediately.
 - Protocol `05`/`06` payloads are XOR-obfuscated with the rolling mask `"Growatt"`
   (header excluded).
 - Protocol `05`/`06` records carry a CRC16-Modbus trailer: records failing the check
